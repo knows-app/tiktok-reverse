@@ -8,6 +8,7 @@ use crate::error::{CoreError, CoreResult};
 
 pub const DEFAULT_BUILD_ID: &str = "android-48.1.3";
 
+const BUILTIN_48_4_2: &str = include_str!("../../../builds/android-48.4.2.toml");
 const BUILTIN_48_1_3: &str = include_str!("../../../builds/android-48.1.3.toml");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +146,7 @@ impl BuildSpec {
 
     pub fn builtin(id: &str) -> CoreResult<Self> {
         match id {
+            "android-48.4.2" | "48.4.2" => Self::from_toml(BUILTIN_48_4_2),
             "android-48.1.3" | "48.1.3" | "latest" => Self::from_toml(BUILTIN_48_1_3),
             other => Err(CoreError::UnknownBuild(other.to_string())),
         }
