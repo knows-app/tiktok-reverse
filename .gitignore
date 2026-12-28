@@ -1,0 +1,32 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build artifacts (maturin)
+*.whl
+
+# Logs
+/logs/
+*.log
+
+# Local secrets / credentials (proxies, IMAP, accounts)
+proxy.txt
+proxies.txt
+*.secret
+.env
+imap.env
+/builds/accounts/
+
+# Stray capture artifact
+/tiktok-reverse/

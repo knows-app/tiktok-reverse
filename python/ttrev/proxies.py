@@ -15,6 +15,11 @@ RotationPolicy = Literal["round_robin", "random"]
 
 _SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
+# RFC 3986 userinfo sub-delims: keep them literal in proxy credentials. Residential
+# proxies (e.g. DataImpulse `user__cr.fr;sessid.<id>`) rely on a literal ';' to
+# select a sticky IP; percent-encoding it to %3B can break the provider parser.
+_USERINFO_SAFE = "!$&'()*+,;="
+
 
 def _check_host_port(host: str, port_text: str) -> None:
     if not host.strip():
@@ -53,9 +58,9 @@ def parse_proxy_url(raw: str, *, default_scheme: str = "http") -> str:
         _check_host_port(host, port_s)
         if ":" in creds:
             user, pwd = creds.split(":", 1)
-            auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@"
+            auth = f"{quote(user, safe=_USERINFO_SAFE)}:{quote(pwd, safe=_USERINFO_SAFE)}@"
         else:
-            auth = f"{quote(creds, safe='')}@"
+            auth = f"{quote(creds, safe=_USERINFO_SAFE)}@"
         return f"{default_scheme}://{auth}{host}:{int(port_s)}"
 
     parts = text.split(":")
@@ -66,7 +71,7 @@ def parse_proxy_url(raw: str, *, default_scheme: str = "http") -> str:
     if len(parts) == 4:
         host, port_s, user, pwd = parts
         _check_host_port(host, port_s)
-        auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@"
+        auth = f"{quote(user, safe=_USERINFO_SAFE)}:{quote(pwd, safe=_USERINFO_SAFE)}@"
         return f"{default_scheme}://{auth}{host}:{int(port_s)}"
 
     raise ValueError("invalid proxy format; expected scheme://[user:pass@]host:port or host:port[:user:pass]")

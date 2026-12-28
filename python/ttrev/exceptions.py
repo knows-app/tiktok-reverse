@@ -43,6 +43,20 @@ class UpstreamApiError(TtrevError):
         self.next_step = next_step
 
 
+class EmptyResponseError(UpstreamApiError):
+    """Upstream returned HTTP 2xx with no body.
+
+    Not always a bug: some passport endpoints (e.g. email send_code) reply with
+    an empty 200 as a *silent rejection* (no code actually sent). Callers that
+    can handle an empty success should catch this explicitly instead of relying
+    on it being fatal.
+    """
+
+    def __init__(self, message: str = "upstream returned empty 2xx body", *, status_code: int | None = None) -> None:
+        super().__init__(message, code="empty_body")
+        self.status_code = status_code
+
+
 class CaptchaChallengeError(UpstreamApiError):
     """TikTok risk response requiring captcha / verify_center resolution."""
 

@@ -15,6 +15,36 @@ Create TikTok accounts via mobile API (`device_register` → `check_email` → `
 - **email endpoints (check/send/verify):** ❌ Error "Maximum number of attempts reached. Try again later."
 - **post-creation account survival:** ❌ Even when register_verify_login passes (~75% early Dec), accounts banned at T+4-5s (statusCode=10221)
 
+## BREAKTHROUGH (2026-12-28) — full signup flow reaches register/v2
+
+With these changes the entire email signup flow now passes **through** `check_code`
+and fails only at `register/v2`:
+
+1. **Sticky residential proxy** — DataImpulse `user__cr.<cc>;sessid.<id>` keeps one
+   exit IP. The old per-request rotation triggered "Maximum number of attempts".
+   Keep `;` literal in the proxy userinfo (`proxies.parse_proxy_url` now preserves
+   RFC 3986 sub-delims). Verified: 5 reqs → same IP, incl. via the real wreq transport.
+2. **Fresh exit country + matching locale** — using a **GB** exit with `--country GB`
+   (locale/region/carrier GB) instead of a US locale over a FR exit made
+   `send_code` actually deliver the email (no more empty-200 / error_code 7).
+3. **OTP reader fixes** — `BODY.PEEK[]` (never marks mail \Seen), search `(ALL)`
+   when a specific alias is given, and `extract_code` prefers the **subject's 6-digit**
+   code (HTML body contains tracking ids like `9524012` that hijacked the match).
+
+### Confirmed wall: `register/v2` → error_code 2013
+
+- Flow status: device_register ✅ → send_code ✅ (email delivered) → check_code ✅
+  (returns `ticket` + `email_code_key`) → **register/v2 ❌ error_code 2013**.
+- `2013` comes back with an **empty `description`** and empty `captcha`.
+- **Control test:** POSTing register/v2 with a *minimal* body (only `email`+`mix_mode`,
+  no password/code/ticket) returns the **identical 2013** — so 2013 is **NOT**
+  field validation (that would return a descriptive error). It is a **blanket
+  pre-validation risk/integrity gate** on the account-creation endpoint.
+- Request headers sent are identical to the passing `check_code` call; only signature
+  values differ. → The simulated MSSDK (Perseus/Medusa/Helios/SDI) is good enough
+  for send/check_code but **not** for register/v2, matching the RESEARCH note that
+  strict MetaSec integrity STARTS at account creation.
+
 ## External Review Findings (2026-12-27)
 
 ### SignServer7 Root Cause

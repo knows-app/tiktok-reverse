@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
+import socket
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -12,8 +15,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .crypto import RequestSigner
 from .exceptions import ConfigurationError, HttpTransportError
-from .proxies import parse_proxy_url
+from .logs import full_body, full_headers, get_logger, log_event
+from .proxies import mask_proxy_url, parse_proxy_url
 from .types import DeviceProfile, StoredCookie
+
+_LOG = get_logger("ttrev.http")
 
 _SIGN_HEADER_KEYS = frozenset(
     {
@@ -66,6 +72,21 @@ def _normalize_origin(url: str, path: str = "/") -> str:
     if parts.scheme not in {"http", "https"} or parts.hostname is None:
         raise ValueError(f"cookie origin must be an HTTP(S) URL: {url!r}")
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+def _resolve_host_ip(host: str | None) -> str | None:
+    """Best-effort DNS resolution of the destination host (for logging the IP)."""
+    if not host:
+        return None
+    try:
+        infos = socket.getaddrinfo(host, None)
+        # Prefer the first IPv4 address, fall back to any.
+        for family, _t, _p, _c, sockaddr in infos:
+            if family == socket.AF_INET:
+                return sockaddr[0]
+        return infos[0][4][0] if infos else None
+    except OSError:
+        return None
 
 
 def export_cookies(jar: Any, origins: Iterable[str]) -> list[StoredCookie]:
@@ -240,11 +261,75 @@ class HttpTransport:
             req_headers = merged
 
         verb = getattr(self._methods, method.upper())
+        parts = urlsplit(url)
+        host = parts.hostname
+        ip = _resolve_host_ip(host)
+        started = time.perf_counter()
+        req_id = self._next_request_id()
+
+        log_event(
+            _LOG,
+            logging.DEBUG,
+            "http.request",
+            f"-> {method.upper()} {parts.scheme}://{host}{parts.path}",
+            request_id=req_id,
+            method=method.upper(),
+            url=str(url),
+            host=host,
+            ip=ip,
+            proxy=mask_proxy_url(self.proxy_url),
+            signed=sign,
+            headers=full_headers(req_headers),
+            body=full_body(body),
+        )
+
         try:
             with self._client.request(verb, url, headers=req_headers, body=body if body else None) as resp:
-                return _read_resp(resp)
+                result = _read_resp(resp)
         except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            log_event(
+                _LOG,
+                logging.ERROR,
+                "http.error",
+                f"!! {method.upper()} {host}{parts.path} failed after {elapsed_ms}ms: {exc}",
+                request_id=req_id,
+                method=method.upper(),
+                url=str(url),
+                host=host,
+                ip=ip,
+                proxy=mask_proxy_url(self.proxy_url),
+                elapsed_ms=elapsed_ms,
+                exc_type=type(exc).__name__,
+                exc=str(exc),
+            )
             raise HttpTransportError(f"HTTP {method.upper()} transport error: {exc}") from exc
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        level = logging.DEBUG if result.ok else logging.WARNING
+        log_event(
+            _LOG,
+            level,
+            "http.response",
+            f"<- {result.status} {method.upper()} {host}{parts.path} ({elapsed_ms}ms, {len(result.content)}b)",
+            request_id=req_id,
+            method=method.upper(),
+            url=str(result.url),
+            host=host,
+            ip=ip,
+            status=result.status,
+            elapsed_ms=elapsed_ms,
+            resp_bytes=len(result.content),
+            content_type=result.headers.get("content-type"),
+            resp_headers=full_headers(result.headers),
+            body=full_body(result.content),
+        )
+        return result
+
+    # Monotonic per-transport request id for correlating request/response logs.
+    def _next_request_id(self) -> int:
+        self._req_seq = getattr(self, "_req_seq", 0) + 1
+        return self._req_seq
 
     def get(self, url: str, **kwargs: Any) -> RawResponse:
         return self.send("GET", url, **kwargs)

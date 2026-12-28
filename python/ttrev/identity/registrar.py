@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Mapping
@@ -14,6 +15,11 @@ from ..exceptions import DeviceRegistrationError, HttpTransportError
 from ..params import append_query, default_query_params, registration_header_dict
 from ..proxies import parse_proxy_url
 from ..types import AccountState, DeviceProfile, GuardCredentials, LocaleConfig, StoredCookie
+from ..sdk.medusa import MedusaEngine
+from ..sdk.sdi_token import SDITokenManager
+from ..logs import full_body, full_headers, get_logger, log_event
+
+_REG = get_logger("ttrev.registrar")
 
 if TYPE_CHECKING:
     from ..client import MobileClient
@@ -150,6 +156,18 @@ class DeviceRegistrar:
             body = encrypt_log_gzip(plain)
             req_hdrs["content-type"] = "application/octet-stream;tt-data=a"
 
+        log_event(
+            _REG,
+            logging.INFO,
+            "register.start",
+            f"device_register mode={self.mode} -> {self.endpoint}",
+            mode=self.mode,
+            endpoint=self.endpoint,
+            req_id=hdr["req_id"],
+            body_len=len(body),
+            model=dev.model,
+            channel=dev.channel,
+        )
         resp = self.client.transport.post(
             url,
             headers=req_hdrs,
@@ -158,6 +176,14 @@ class DeviceRegistrar:
             check_url_device=False,
         )
         if not resp.ok:
+            log_event(
+                _REG,
+                logging.ERROR,
+                "register.http_error",
+                f"device_register HTTP {resp.status}",
+                http_status=resp.status,
+                body=resp.text[:500],
+            )
             raise HttpTransportError(
                 f"device registration HTTP {resp.status}",
                 status_code=resp.status,
@@ -169,6 +195,46 @@ class DeviceRegistrar:
             raise DeviceRegistrationError("device registration returned invalid JSON") from exc
 
         ids = decode_register_response(parsed)
+
+        # Refresh MSSDK engines with registration response data
+        # The response typically includes SDI token and seed-related data
+        if self.client is not None and "sdi_token" in parsed:
+            self.client.sdi.refresh_with_response(parsed)
+
+        # Update Medusa seed if available in response (often "seed" or "app_seed")
+        seed_data = parsed.get("seed") or parsed.get("app_seed") or parsed.get("mssdk_seed")
+        if seed_data and isinstance(seed_data, str) and len(seed_data) == 64:
+            # Convert hex string to bytes if needed
+            if all(c in "0123456789abcdef" for c in seed_data.lower()):
+                hex_seed = seed_data.lower()
+                byte_seed = bytes.fromhex(hex_seed)
+            else:
+                byte_seed = seed_data.encode("utf-8")
+            self.client.medusa.seed = byte_seed
+            self.client.medusa.update_timestamp(parsed.get("timestamp_ms", int(time.time() * 1000)))
+            log_event(
+                _REG,
+                logging.DEBUG,
+                "register.seed",
+                f"Medusa seed updated from device_register ({len(seed_data)} chars)",
+                seed_prefix=seed_data[:16],
+                seed_len=len(seed_data),
+            )
+
+        log_event(
+            _REG,
+            logging.INFO,
+            "register.ok",
+            f"device_register OK device_id={ids.device_id} install_id={ids.install_id}",
+            http_status=resp.status,
+            device_id=ids.device_id,
+            install_id=ids.install_id,
+            has_device_token=bool(ids.device_token),
+            resp_keys=list(parsed.keys())[:20],
+            resp_headers=full_headers(resp.headers),
+            body=full_body(resp.content),
+        )
+
         updated = dev.model_copy(
             update={
                 "device_id": ids.device_id,
@@ -194,8 +260,17 @@ class DeviceRegistrar:
             else "https://log-va.tiktokv.com/service/2/app_alert_check/"
         )
         q = default_query_params(dev, self.client.account.locale, build=self.client.account.build_id)
+        log_event(_REG, logging.INFO, "activate.start", f"app_alert_check -> {base}", endpoint=base)
         resp = self.client.transport.get(append_query(base, q))
         if not resp.ok:
+            log_event(
+                _REG,
+                logging.ERROR,
+                "activate.http_error",
+                f"activation HTTP {resp.status}",
+                http_status=resp.status,
+                body=resp.text[:300],
+            )
             raise HttpTransportError(
                 f"device activation HTTP {resp.status}",
                 status_code=resp.status,
@@ -204,8 +279,25 @@ class DeviceRegistrar:
         self.client.sync_cookies()
         try:
             data = resp.json()
-            return dict(data) if isinstance(data, dict) else {"raw": data}
+            result = dict(data) if isinstance(data, dict) else {"raw": data}
+            log_event(
+                _REG,
+                logging.INFO,
+                "activate.ok",
+                f"activation OK HTTP {resp.status}",
+                http_status=resp.status,
+                resp_keys=list(result.keys())[:20],
+            )
+            return result
         except ValueError:
+            log_event(
+                _REG,
+                logging.WARNING,
+                "activate.non_json",
+                "activation returned non-JSON body",
+                http_status=resp.status,
+                body_preview=resp.text[:200],
+            )
             return {"raw": resp.text}
 
 

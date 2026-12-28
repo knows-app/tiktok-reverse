@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import string
 from collections.abc import Callable, Mapping
@@ -16,9 +17,12 @@ from .handsets import random_account
 from .identity.accounts import AccountAuth
 from .identity.registrar import DeviceRegistrar, RegisterMode
 from .identity.solver import CaptchaEngine
+from .logs import get_logger, log_event, redact, summarize_mapping
 from .proxies import ProxyManager, mask_proxy_url
 from .store.sqlite import StateStore
 from .types import AccountState
+
+_PROV = get_logger("ttrev.provisioner")
 
 _USER_ALPHA = string.ascii_lowercase + string.digits
 _PASS_ALPHA = string.ascii_letters + string.digits + "!@#$%"
@@ -114,6 +118,23 @@ class AccountProvisioner:
                 if self.solve_captchas
                 else None
             )
+            log_event(
+                _PROV,
+                logging.INFO,
+                "provision.attempt",
+                f"attempt {attempt}/{self.max_retries + 1} for {account_id or 'account'}",
+                attempt=attempt,
+                account_id=account_id,
+                proxy=mask_proxy_url(proxy),
+                country=self.country,
+                build_id=self.build_id,
+                model=account.device.model,
+                channel=account.device.channel,
+                device_id=account.device.device_id or None,
+                locale=summarize_mapping(account.locale.model_dump() if hasattr(account.locale, "model_dump") else None),
+                solve_captchas=self.solve_captchas,
+                register_mode=self.register_mode,
+            )
             try:
                 with MobileClient(account, resolver=resolver) as client:
                     reg = DeviceRegistrar(
@@ -133,6 +154,15 @@ class AccountProvisioner:
                             if creds_fn is not None
                             else generate_credentials(prefix=username_prefix)
                         )
+                        log_event(
+                            _PROV,
+                            logging.INFO,
+                            "provision.username",
+                            f"registering username {username}",
+                            username=username,
+                            has_password=True,
+                            birthday=birthday,
+                        )
                         AccountAuth(client).register_username(
                             username,
                             password,
@@ -143,8 +173,21 @@ class AccountProvisioner:
                     client.sync_cookies()
                     if self.store is not None:
                         self.store.save_account(client.account)
+                        log_event(_PROV, logging.INFO, "provision.stored", "account persisted to store")
                     if proxy and self.proxies is not None:
                         self.proxies.mark_ok(proxy)
+                    log_event(
+                        _PROV,
+                        logging.INFO,
+                        "provision.ok",
+                        f"account created (attempt {attempt})",
+                        attempt=attempt,
+                        device_id=client.account.device.device_id,
+                        install_id=client.account.device.install_id,
+                        username=username,
+                        proxy=mask_proxy_url(proxy),
+                        status=client.account.status,
+                    )
                     return ProvisionOutcome(
                         ok=True,
                         account=client.account,
@@ -155,8 +198,32 @@ class AccountProvisioner:
                     )
             except Exception as exc:
                 last_err = str(exc)
+                log_event(
+                    _PROV,
+                    logging.ERROR,
+                    "provision.fail",
+                    f"attempt {attempt} failed: {type(exc).__name__}: {exc}",
+                    attempt=attempt,
+                    account_id=account_id,
+                    proxy=mask_proxy_url(proxy),
+                    exc_type=type(exc).__name__,
+                    exc=str(exc),
+                    exc_code=getattr(exc, "code", None),
+                    penalize_proxy=bool(proxy and self.proxies is not None and _penalize_proxy(exc)),
+                    exc_info=True,
+                )
                 if proxy and self.proxies is not None and _penalize_proxy(exc):
                     self.proxies.mark_failed(proxy)
+
+        log_event(
+            _PROV,
+            logging.ERROR,
+            "provision.giveup",
+            f"all attempts failed: {last_err or 'provisioning failed'}",
+            attempts=self.max_retries + 1,
+            account_id=account_id,
+            last_error=last_err,
+        )
 
         return ProvisionOutcome(
             ok=False,
@@ -181,6 +248,17 @@ class AccountProvisioner:
         if concurrency <= 0:
             raise ValueError("concurrency must be positive")
 
+        log_event(
+            _PROV,
+            logging.INFO,
+            "provision.batch.start",
+            f"batch of {count} (concurrency {min(count, concurrency)})",
+            count=count,
+            concurrency=min(count, concurrency),
+            create_username=create_username,
+            solver_count=len(self.proxies) if self.proxies else 0,
+        )
+
         def _task(idx: int) -> ProvisionOutcome:
             aid = f"{account_prefix}-{idx + 1}" if account_prefix else None
             return self.provision_one(
@@ -193,14 +271,30 @@ class AccountProvisioner:
 
         workers = min(count, concurrency)
         if workers == 1:
-            return [_task(i) for i in range(count)]
+            results = [_task(i) for i in range(count)]
+            return _log_batch_summary(results)
 
         out: list[ProvisionOutcome | None] = [None] * count
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {pool.submit(_task, i): i for i in range(count)}
             for f in as_completed(futs):
                 out[futs[f]] = f.result()
-        return [item for item in out if item is not None]
+        return _log_batch_summary([item for item in out if item is not None])
+
+
+def _log_batch_summary(results: list[ProvisionOutcome]) -> list[ProvisionOutcome]:
+    ok = sum(1 for r in results if r.ok)
+    log_event(
+        _PROV,
+        logging.INFO,
+        "provision.batch.done",
+        f"batch complete: {ok}/{len(results)} ok",
+        total=len(results),
+        ok=ok,
+        failed=len(results) - ok,
+        usernames=[r.username for r in results if r.username],
+    )
+    return results
 
 
 def _penalize_proxy(exc: Exception) -> bool:

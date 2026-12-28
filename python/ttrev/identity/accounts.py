@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from ..crypto import xor_encode
-from ..exceptions import UpstreamApiError
+from ..exceptions import EmptyResponseError, UpstreamApiError
+from ..logs import get_logger, log_event
 
 if TYPE_CHECKING:
     from ..client import MobileClient
+
+_AUTH = get_logger("ttrev.auth")
 
 
 class AccountAuth:
@@ -89,13 +93,24 @@ class AccountAuth:
         *,
         password: str | None = None,
         extra_fields: Mapping[str, Any] | None = None,
+        include_password_in_send_code: bool = False,
     ) -> dict[str, Any]:
+        log_event(
+            _AUTH,
+            logging.INFO,
+            "auth.email_signup.start",
+            "start email signup",
+            code_type=code_type,
+            has_password=password is not None,
+            email_domain=email.split("@")[-1] if "@" in email else None,
+        )
         chk = self.client.call(
             "/passport/user/check_email_registered",
             form={"email": xor_encode(email), "mix_mode": "1"},
         )
         chk_data = self._extract_data(chk)
         if chk_data.get("is_registered", 0):
+            log_event(_AUTH, logging.WARNING, "auth.email_signup.already", "email already registered")
             raise UpstreamApiError("email is already registered", code="already_registered", data=chk_data)
 
         fields: dict[str, Any] = {
@@ -105,12 +120,49 @@ class AccountAuth:
             "fixed_mix_mode": "1",
             **dict(extra_fields or {}),
         }
-        if password is not None:
+        # NOTE: the real TikTok flow does NOT send the password in the send_code
+        # request; it is only used later in complete_email_signup. Including it
+        # here can trigger a silent rejection (empty 200). Keep it off by default.
+        if password is not None and include_password_in_send_code:
             fields["password"] = xor_encode(password)
-        sent = self.client.call("/passport/email/send_code/", form=fields)
+        try:
+            sent = self.client.call("/passport/email/send_code/", form=fields)
+        except EmptyResponseError:
+            # Empty 2xx from send_code = TikTok accepted the request but did NOT
+            # send any code (silent rejection). Never treat this as success.
+            log_event(
+                _AUTH,
+                logging.ERROR,
+                "auth.email_signup.no_send",
+                "send_code returned empty 2xx body: TikTok did NOT send a code (silent rejection)",
+                email_domain=email.split("@")[-1] if "@" in email else None,
+                code_type=code_type,
+                had_password=password is not None,
+            )
+            self.state.update(
+                {
+                    "status": "send_code_rejected",
+                    "next_step": "send_code",
+                    "method": "email",
+                    "email": email,
+                    "code_type": code_type,
+                }
+            )
+            raise UpstreamApiError(
+                "send_code returned empty body: no verification code was sent",
+                code="send_code_no_send",
+            ) from None
         sent_data = self._extract_data(sent)
         if sent_data.get("has_account"):
+            log_event(_AUTH, logging.WARNING, "auth.email_signup.has_account", "email already has account")
             raise UpstreamApiError("email already has an account", code="already_registered", data=sent_data)
+        log_event(
+            _AUTH,
+            logging.INFO,
+            "auth.email_signup.codesent",
+            "verification code sent",
+            retry_time=sent_data.get("retry_time", 30),
+        )
 
         self.client.account.status = "needs_otp"
         self.client.sync_cookies()
@@ -204,20 +256,24 @@ class AccountAuth:
         else:
             raise UpstreamApiError("signup method not initialized")
 
-        ticket = self._extract_data(res).get("ticket")
+        check_data = self._extract_data(res)
+        ticket = check_data.get("ticket")
         if not ticket:
             raise UpstreamApiError("check_code response missing ticket", data=res)
 
         self.client.account.status = "verified"
         self.client.sync_cookies()
-        self.state.update(
-            {
-                "status": "verified",
-                "next_step": "complete",
-                "ticket": str(ticket),
-                "otp": code,
-            }
-        )
+        next_state: dict[str, Any] = {
+            "status": "verified",
+            "next_step": "complete",
+            "ticket": str(ticket),
+            "otp": code,
+        }
+        # check_code also returns email_code_key on email flows; register/v2 needs
+        # it (and the ticket) or it rejects with error_code 2013.
+        if check_data.get("email_code_key"):
+            next_state["email_code_key"] = str(check_data["email_code_key"])
+        self.state.update(next_state)
         return self.public_state()
 
     def complete_email_signup(
@@ -240,6 +296,12 @@ class AccountAuth:
         }
         if self.state.get("otp"):
             form["code"] = xor_encode(str(self.state["otp"]))
+        # The ticket + email_code_key from check_code authenticate this register
+        # call; omitting them triggers error_code 2013.
+        if self.state.get("ticket"):
+            form["ticket"] = xor_encode(str(self.state["ticket"]))
+        if self.state.get("email_code_key"):
+            form["email_code_key"] = xor_encode(str(self.state["email_code_key"]))
         if recaptcha_token:
             form["recaptcha_token"] = recaptcha_token
         res = self.client.call("/passport/email/register/v2/", form=form)
@@ -302,6 +364,15 @@ class AccountAuth:
         birthday: str | None = None,
         update_login_name: bool = False,
     ) -> dict[str, Any]:
+        log_event(
+            _AUTH,
+            logging.INFO,
+            "auth.username_register.start",
+            f"register username {username}",
+            username=username,
+            birthday=birthday,
+            update_login_name=update_login_name,
+        )
         res = self.client.call(
             "/passport/username/register/",
             form={
@@ -312,6 +383,13 @@ class AccountAuth:
             },
         )
         self._finish_auth(res)
+        log_event(
+            _AUTH,
+            logging.INFO,
+            "auth.username_register.ok",
+            f"username {username} registered",
+            username=username,
+        )
         if birthday:
             self.verify_age(birthday, session_registered=1, is_guest=False)
         if update_login_name:
@@ -340,8 +418,16 @@ class AccountAuth:
         else:
             raise ValueError("one of email, username, or mobile is required")
 
+        log_event(
+            _AUTH,
+            logging.INFO,
+            "auth.login.start",
+            "password login",
+            method="email" if email else "username" if username else "mobile",
+        )
         res = self.client.call("/passport/user/login/", form=form)
         self._finish_auth(res)
+        log_event(_AUTH, logging.INFO, "auth.login.ok", "login succeeded")
         return self.public_state()
 
     def check_age(
