@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from ..client import MobileClient
 
 JSON_REGISTER_URL = "https://log-boot.tiktokv.com/service/2/device_register/"
-BINARY_REGISTER_URL = "https://log-va.tiktokv.com/service/2/device_register/"
+BINARY_REGISTER_URL = "https://log16-normal-no1a.tiktokv.eu/service/2/device_register/"
 
 RegisterMode = Literal["json", "ttencrypt"]
 
@@ -137,7 +137,7 @@ class DeviceRegistrar:
             self.client.account.locale,
             build=self.client.account.build_id,
             now_ms=ms,
-            extra={"req_id": hdr["req_id"]},
+            extra={"req_id": hdr["req_id"], "SdkToken": "all", "GetSeed": "all"},
         )
         url = append_query(self.endpoint, q)
 
@@ -157,6 +157,7 @@ class DeviceRegistrar:
             sign_opts=sign_opts,
             check_url_device=False,
         )
+        self.client._ingest_response(resp)
         if not resp.ok:
             raise HttpTransportError(
                 f"device registration HTTP {resp.status}",
@@ -181,6 +182,27 @@ class DeviceRegistrar:
         if self.client.account.status == "unregistered":
             self.client.account.status = "device_ready"
         self.client.transport.set_device(updated)
+        if hasattr(self.client, "mssdk"):
+            self.client.mssdk.device_id = ids.device_id
+            self.client.mssdk.install_id = ids.install_id
+            if ids.device_token:
+                self.client.mssdk.device_token = ids.device_token
+            else:
+                try:
+                    from ..mssdk.device_guard import run_dsign
+                    dt, dts = run_dsign(self.client)
+                    if dt:
+                        ids = RegisteredIds(
+                            device_id=ids.device_id,
+                            install_id=ids.install_id,
+                            bd_did=ids.bd_did,
+                            ssid=ids.ssid,
+                            device_token=dt,
+                            new_user=ids.new_user,
+                            has_tnc=ids.has_tnc,
+                        )
+                except Exception as e:
+                    print(f"[DSIGN] warn: {e}")
         self.client.sync_cookies()
         return ids
 

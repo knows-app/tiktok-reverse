@@ -18,6 +18,7 @@ from .exceptions import (
 from .http import HttpTransport, RawResponse
 from .identity.captcha import ChallengeInput, ChallengeResolver
 from .params import append_query, default_query_params, format_user_agent
+from .mssdk import MssdkSession, MssdkClock, MssdkSigner, patch_http_transport_for_mssdk
 from .types import AccountState
 
 _CHALLENGE_FIELDS = frozenset(
@@ -62,6 +63,22 @@ class MobileClient:
         )
         if account.cookies:
             self.transport.restore_cookies(account.cookies)
+        priv, pub = self.ensure_guard_keys()
+        self.mssdk = MssdkSession(
+            clock=MssdkClock(),
+            device_id=account.device.device_id or "",
+            install_id=account.device.install_id or "",
+            build=account.build_id or "android-48.4.2",
+        )
+        self.mssdk.ticket_guard_private = priv
+        self.mssdk.ticket_guard_public = pub
+        self.mssdk.device_guard_private = priv
+        self.mssdk.device_guard_public = pub
+        self.mssdk_signer = MssdkSigner(self.mssdk)
+        # Monkey-patch HTTP transport instance to inject MSSDK headers on every request
+        self._orig_send = patch_http_transport_for_mssdk(
+            self.transport, self.mssdk_signer
+        )
         self.last_response: RawResponse | None = None
 
     def _sync_resolver(self) -> None:
@@ -93,7 +110,7 @@ class MobileClient:
     def _ingest_response(self, resp: RawResponse) -> None:
         self.last_response = resp
         tok = resp.headers.get("x-tt-token")
-        if tok and self.account.session_token is not None:
+        if tok:
             self.account.session_token = tok
         srv_tg = resp.headers.get("tt-ticket-guard-server-data")
         if srv_tg:
@@ -280,6 +297,7 @@ class MobileClient:
             body_bytes = urlencode([(k, str(v)) for k, v in fields.items()]).encode("utf-8")
             req_headers.setdefault("content-type", "application/x-www-form-urlencoded; charset=UTF-8")
 
+        self.mssdk.tick()
         resp = self.transport.send(
             method,
             url,
